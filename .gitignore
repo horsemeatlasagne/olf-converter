@@ -1,0 +1,14 @@
+.DS_Store
+data/
+.venv/
+.claude/
+CLAUDE.md
+.env.local
+__pycache__/
+out/
+test/
+docs/vendor/
+docs/dev/
+
+coulomb/
+
