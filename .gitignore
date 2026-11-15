@@ -1,14 +1,27 @@
+# OS / editor
 .DS_Store
-data/
+
+# Python
 .venv/
+__pycache__/
+*.py[cod]
+
+# Local output and scratch
+data/
+out/
+test/
+devdocs/
+.re-scratch/
+
+# Vendor sources and extracted bundles
+docs/vendor/
+docs/dev/
+coulomb/
+*.app/
+
+# Local config and tooling
 .claude/
 CLAUDE.md
 .env.local
-__pycache__/
-out/
-test/
-docs/vendor/
-docs/dev/
-
-coulomb/
-
+/.cocoindex_code/
+.serena/
