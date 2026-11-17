@@ -1,6 +1,6 @@
 # SPEC — olfconv
 
-Status: draft for review. No implementation starts until this is approved.
+Status: approved. Implemented in this repository; open items are tracked in §12.
 
 ## 1. Purpose
 
