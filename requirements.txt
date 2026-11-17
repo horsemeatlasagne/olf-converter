@@ -1,0 +1,1 @@
+# Intentionally empty: olfconv is stdlib-only (see docs/SPEC.md §5).
