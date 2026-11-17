@@ -14,7 +14,6 @@ devdocs/
 .re-scratch/
 
 # Vendor sources and extracted bundles
-docs/vendor/
 docs/dev/
 coulomb/
 *.app/
