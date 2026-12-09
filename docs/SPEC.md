@@ -7,10 +7,10 @@ Status: approved. Implemented in this repository; open items are tracked in §12
 A command-line tool that converts a myViewBoard **OLF** file into:
 
 1. **PDF** — faithful, vector, offline, no third-party dependencies.
-2. **Markdown** — opt-in, via the official MinerU cloud API, followed by an
-   LLM correction pass that we run ourselves.
+2. **Markdown** — via the official MinerU cloud API (the default output
+   format). An LLM correction pass is optional and enabled by `--llm`.
 
-The PDF path is the primary artifact and must work with no network access. The
+The PDF path must work with no network access. The
 Markdown path is explicitly lossy and best-effort.
 
 ## 2. Non-goals
@@ -31,20 +31,24 @@ See `GLOSSARY.md`. Terms used below: *page*, *element*, *ink*, *canvas*,
 ## 4. CLI
 
 ```
-python -m olfconv input.olf [-o OUT] [--format pdf|md|both]
+python -m olfconv INPUT [-o OUT] [--format pdf|md|both|assets]
                             [--mode faithful|light]     # pdf path only
                             [--dpi N]                   # md path render
                             [--lang CODE]               # MinerU language
                             [--model pipeline|vlm]
-                            [--no-llm]                  # skip correction pass
+                            [--llm]                     # opt-in correction pass
                             [--keep-workdir]
                             [-v|-q]
 ```
 
-Defaults: `--format pdf`, `--mode faithful`, `--dpi 300`, `--lang latin`,
-`--model vlm`.
+Defaults: `--format md`, `--mode faithful`, `--dpi 300`, `--lang latin`,
+`--model vlm`, correction pass off.
 
-Output naming: `input.pdf`, `input.md` + `input.images/`.
+`INPUT` may be one `.olf` file or a directory. In conversion modes a
+directory is expanded non-recursively to its sorted direct `.olf` children;
+`-o` then names the output directory. Output naming for one input: `input.pdf`,
+`input.md` + `assets/input/`. In `assets` mode, `INPUT` is a Markdown file or
+directory and the direct `.md`/`.markdown` children are localized in place.
 
 Exit codes: `0` success, `2` bad input file, `3` render error, `4` missing
 credentials, `5` MinerU API failure, `6` LLM pass failure.
@@ -61,7 +65,8 @@ and rename on success.
 | `olfconv.render`  | element → drawing primitives in a device coordinate space; two profiles (`faithful`, `light`)                        | geom, olf            |
 | `olfconv.pdf`     | minimal PDF writer: objects, pages, content streams, ExtGState alpha, JPEG and PNG XObjects                          | stdlib (`zlib` only) |
 | `olfconv.raster`  | `render` output → PNG at a given DPI (`--dpi`), for the MD path                                                      | render               |
-| `olfconv.mineru`  | cloud API client: presigned upload, poll, download zip, extract, rewrite image links                                 | stdlib (`urllib`)    |
+| `olfconv.mineru`  | cloud API client: presigned upload, poll, download zip, extract                                                      | stdlib (`urllib`)    |
+| `olfconv.assets`  | localize MinerU bundle images and remote Markdown image URLs into `assets/<stem>/`                                   | stdlib (`urllib`)    |
 | `olfconv.correct` | OpenAI-compatible chat client; per-page correction; figure-reference validation; whole-document heading pass         | stdlib (`urllib`)    |
 | `olfconv.cli`     | argument parsing, orchestration, logging, exit codes                                                                 | all                  |
 
@@ -91,6 +96,11 @@ write_pdf(pages: list[DisplayList], out: Path) -> None
 
 # olfconv.raster
 write_png(pages: list[DisplayList], dpi: int, out_dir: Path) -> list[Path]
+
+# olfconv.assets
+localize_markdown(markdown, assets_dir, source_images=None) -> (markdown, report)
+localize_file(md_path, source_images=None) -> report
+localize_directory(directory) -> list[report]
 ```
 
 The `DisplayList` boundary is the key seam: it makes the renderer testable
@@ -116,11 +126,12 @@ Page box: **297 × 167 mm** (841.89 × 473.39 pt), no margins, 16:9 preserved.
      → raster.write_png  ──┬→ upload PNGs (or a light PDF) to MinerU
                            └→ keep PNGs for the correction pass
 MinerU → zip → full.md + content_list.json + images/
-     → rewrite ![..](images/x) to local files
+     → copy images/x to assets/<stem>/ and rewrite links
+     → download/validate remote image URLs into the same assets dir
      → per page: correct(page_png, mineru_md_page) → corrected_md_page
      → validate figure refs; re-insert any dropped ones
      → whole-document text-only heading pass
-     → out.md + out.images/
+     → out.md + assets/<out-stem>/
 ```
 
 One render serves both consumers. The correction pass sees the **light
@@ -208,7 +219,11 @@ Base `https://mineru.net/api/v4`, header `Authorization: Bearer <token>`.
    `failed`. Backoff 3 s → 15 s, overall timeout 15 min (configurable).
 4. On `done`, download `full_zip_url` immediately (no retention guarantee) and
    extract into the work directory.
-5. Rewrite `![…](images/x)` links to a sibling `OUT.images/` directory.
+5. Copy `![…](images/x)` targets to a sibling `assets/<out-stem>/` directory
+   and rewrite the links. Remote `http(s)` image links are downloaded into the
+   same directory, validated as `image/*`, and hashed by URL. Failures leave
+   the original link intact. Localization is idempotent and creates one `.bak`
+   beside the Markdown on the first rewrite.
 
 Recorded error codes we surface verbatim: `A0202` (bad token), `A0211`
 (expired token), `-60005` (file >200 MB), `-60006` (pages >200), `-60018`
@@ -236,19 +251,28 @@ question, not a settled one — see open item O-1.
   known regression where both figures were dropped.
 - Whole-document pass: text only, no images; fixes heading levels and list
   continuity across page boundaries.
-- `--no-llm` skips both passes and leaves MinerU's markdown untouched.
+- Caching: each correction result is stored in
+  `<workdir>/.correction-cache/{pages,heading}/<sha256>.json`. The key hashes
+  the exact request inputs (page text, page image bytes, or heading-pass text)
+  plus `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL`, so a repeated run with
+  unchanged inputs and service configuration does not call the model again.
+  Cache writes are atomic; malformed entries are ignored.
+- The correction pass is off unless `--llm` is passed;
+  `--no-llm` is retained as an explicit way to skip it.
 
 ## 11. Configuration
 
 | var                | used by         | required              |
 | ------------------ | --------------- | --------------------- |
-| `MINERU_API_TOKEN` | MinerU client   | yes for `--format md` |
-| `LLM_BASE_URL`     | correction pass | yes unless `--no-llm` |
-| `LLM_API_KEY`      | correction pass | yes unless `--no-llm` |
-| `LLM_MODEL`        | correction pass | yes unless `--no-llm` |
+| `MINERU_API_TOKEN` / `MINERU_API_KEY` | MinerU client | yes for Markdown output |
+| `LLM_BASE_URL`     | correction pass | only with `--llm` |
+| `LLM_API_KEY`      | correction pass | only with `--llm` |
+| `LLM_MODEL`        | correction pass | only with `--llm` |
 
-Fallback: `.env.local` in the working directory (already gitignored). Missing
-credentials fail before any rendering, with exit code 4.
+Fallback: `.env` and `.env.local` in the working directory (both gitignored;
+`.env.local` wins). For MinerU, `MINERU_API_KEY` is accepted as a legacy alias
+when `MINERU_API_TOKEN` is unset. Missing credentials fail before any
+rendering, with exit code 4.
 
 ## 11.1 Privacy
 
@@ -278,9 +302,9 @@ Automated (no network):
 
 1. `devdocs/examples/coulomb/26_09_22_coulomb.olf` → PDF: opens, 7 pages, each 841.89 × 473.39
    pt, non-trivial content stream length, byte-identical across two runs.
-2. The same OLF → `--format md --no-llm` with a stubbed MinerU transport
-   writes the zip to disk; extraction and link rewriting are asserted on a
-   fixture zip.
+2. The same OLF → Markdown output with a stubbed MinerU transport writes the
+   zip to disk; extraction and `assets/<stem>/` link rewriting are asserted on
+   a fixture zip.
 3. Figure-reference validator: a stubbed LLM that drops an image must cause the
    reference to be re-inserted and a warning emitted.
 4. Contrast: `#FFE600` on white is raised to ≥4.5:1; `#000000` on white is
@@ -295,5 +319,5 @@ screenshots; Markdown quality on the real API.
 1. `olf` + `geom` + `render` + `pdf` → working faithful PDF. (Largest slice,
    no network, fully testable.)
 2. `--mode light` + contrast rules → light PDF; visual check.
-3. `raster` + `mineru` → `--format md --no-llm` end to end.
-4. `correct` → full Markdown pipeline.
+3. `raster` + `mineru` + `assets` → `--format md` end to end.
+4. `correct` → optional `--llm` Markdown pipeline.

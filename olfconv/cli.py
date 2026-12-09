@@ -24,16 +24,24 @@ PAGE_HEIGHT_MM = 167.0
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="olfconv", description="Convert myViewBoard OLF files.")
-    p.add_argument("input", type=Path, help="input .olf file")
+    p = argparse.ArgumentParser(
+        prog="olfconv",
+        description="Convert myViewBoard OLF files and localize Markdown images.",
+    )
+    p.add_argument("input", type=Path, help=".olf file/directory, or Markdown for --format assets")
     p.add_argument("-o", "--out", type=Path, help="output path (default: derived from input)")
-    p.add_argument("--format", choices=["pdf", "md", "both"], default="pdf")
+    p.add_argument("--format", choices=["pdf", "md", "both", "assets"], default="md",
+                   help="convert to Markdown/PDF, or localize images in existing Markdown")
     p.add_argument("--mode", choices=[FAITHFUL, LIGHT], default=FAITHFUL,
                    help="render profile for the PDF path")
     p.add_argument("--dpi", type=int, default=300, help="raster DPI for the md path")
     p.add_argument("--lang", default="latin", help="MinerU language pack")
     p.add_argument("--model", choices=["pipeline", "vlm"], default="vlm")
-    p.add_argument("--no-llm", action="store_true", help="skip the correction pass")
+    p.add_argument("--llm", dest="use_llm", action="store_true",
+                   help="run the optional correction pass (requires an LLM service)")
+    p.add_argument("--no-llm", dest="use_llm", action="store_false",
+                   help="skip the correction pass (default)")
+    p.set_defaults(use_llm=False)
     p.add_argument("--heading-pass", action="store_true",
                    help="also run the whole-document heading/continuity pass (off by default)")
     p.add_argument("--no-pii-strip", action="store_true",
@@ -70,6 +78,7 @@ def convert_to_pdf(doc, out, args):
             skipped[kind] = skipped.get(kind, 0) + 1
         pages.append(dl)
 
+    out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".tmp")
     write_pdf(pages, tmp)
     tmp.replace(out)
@@ -81,46 +90,74 @@ def convert_to_pdf(doc, out, args):
     return pages
 
 
-def main(argv=None):
-    args = build_parser().parse_args(argv)
+def _collect_inputs(path, formats=("pdf", "md", "both")):
+    """Return input files or one directory for the selected operation."""
+    path = Path(path).expanduser()
+    assets_mode = formats == ("assets",)
+    suffixes = {".md", ".markdown"} if assets_mode else {".olf"}
+    label = "Markdown" if assets_mode else "OLF"
+    if path.is_file():
+        if path.suffix.lower() not in suffixes:
+            raise ValueError(f"input is not an {label} file: {path}")
+        return [path], False
+    if path.is_dir():
+        if assets_mode:
+            return [path], False
+        files = sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in suffixes)
+        if not files:
+            raise ValueError(f"no {label} files found in directory: {path}")
+        return files, True
+    raise FileNotFoundError(path)
 
-    if not args.input.exists():
-        print(f"error: no such file: {args.input}", file=sys.stderr)
-        return EXIT_BAD_INPUT
 
-    # Courtesy PII strip (on by default), applied to the input file itself
-    # before anything else runs. Irreversible by design: the point is that the
-    # OLF you keep on disk no longer carries editor identity.
-    work_input = args.input
-    if not args.no_pii_strip:
+def _output_path(input_path, args, batch, suffix):
+    if not batch and args.out:
+        if args.out.exists() and args.out.is_dir():
+            return args.out / f"{input_path.stem}{suffix}"
+        if args.format == "both" and args.out.suffix.lower() in {".pdf", ".md"}:
+            return args.out.with_suffix(suffix)
+        return args.out
+    root = args.out if batch and args.out else input_path.parent
+    return Path(root) / f"{input_path.stem}{suffix}"
+
+
+def _workdir_for(input_path, args, batch, out_md):
+    if args.workdir is None:
+        return None
+    root = Path(args.workdir)
+    return root / input_path.stem if batch else root
+
+
+def _run_one(args, input_path, batch=False):
+    if args.format == "assets":
         try:
-            from .pii import strip_in_place
-            report = strip_in_place(args.input)
-            if report["fields"] or report["emails"]:
-                _log(args, f"privacy: stripped {report['fields']} identity field(s) "
-                           f"and {report['emails']} e-mail address(es) from {args.input} (in place)")
+            from .assets import localize_directory, localize_file
+            if input_path.is_dir():
+                reports = localize_directory(
+                    input_path, verbose=args.verbose, log=lambda m: _log(args, m),
+                )
+                if not reports:
+                    print(f"error: no Markdown files found in directory: {input_path}", file=sys.stderr)
+                    return EXIT_BAD_INPUT
             else:
-                _log(args, "privacy: no identity metadata found")
+                reports = [localize_file(
+                    input_path, verbose=args.verbose, log=lambda m: _log(args, m),
+                )]
         except Exception as exc:
-            print(f"error: PII strip failed: {exc}", file=sys.stderr)
-            return EXIT_BAD_INPUT
+            print(f"error: {input_path}: asset localization failed: {exc}", file=sys.stderr)
+            return EXIT_RENDER
+        return EXIT_OK if not any(r.failed for r in reports) else EXIT_MINERU
 
-    return _run(args, work_input)
-
-
-def _run(args, input_path):
     if args.format in ("pdf", "both"):
-        out = args.out if (args.out and args.format == "pdf") else input_path.with_suffix(".pdf")
-        if args.format == "both" and args.out and args.out.suffix == ".md":
-            out = input_path.with_suffix(".pdf")
+        out = _output_path(input_path, args, batch, ".pdf")
         try:
             with Document.load(input_path) as doc:
                 convert_to_pdf(doc, out, args)
         except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            print(f"error: {input_path}: {exc}", file=sys.stderr)
             return EXIT_BAD_INPUT
         except Exception as exc:
-            print(f"error: render failed: {exc}", file=sys.stderr)
+            print(f"error: {input_path}: render failed: {exc}", file=sys.stderr)
             return EXIT_RENDER
         _log(args, f"wrote {out}")
 
@@ -130,19 +167,61 @@ def _run(args, input_path):
         except ImportError as exc:
             print(f"error: markdown path unavailable: {exc}", file=sys.stderr)
             return EXIT_RENDER
-        md_out = args.out if (args.out and args.out.suffix == ".md") else input_path.with_suffix(".md")
+        md_out = _output_path(input_path, args, batch, ".md")
         try:
             mdpath.convert(
                 input_path, md_out, dpi=args.dpi, lang=args.lang, model=args.model,
-                use_llm=not args.no_llm, heading_pass=args.heading_pass,
+                use_llm=args.use_llm, heading_pass=args.heading_pass,
                 keep_workdir=args.keep_workdir,
-                workdir=args.workdir, log=lambda m: _log(args, m),
+                workdir=_workdir_for(input_path, args, batch, md_out),
+                log=lambda m: _log(args, m),
             )
         except KeyError as exc:
-            print(f"error: missing credentials: {exc}", file=sys.stderr)
+            print(f"error: {input_path}: missing credentials: {exc}", file=sys.stderr)
             return EXIT_NO_CREDENTIALS
+        except ImportError as exc:
+            print(f"error: {input_path}: markdown dependencies unavailable: {exc}", file=sys.stderr)
+            return EXIT_RENDER
         except Exception as exc:
-            print(f"error: markdown path failed: {exc}", file=sys.stderr)
+            print(f"error: {input_path}: markdown path failed: {exc}", file=sys.stderr)
             return EXIT_MINERU
-
+        _log(args, f"wrote {md_out}")
     return EXIT_OK
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+
+    try:
+        inputs, batch = _collect_inputs(args.input, (args.format,))
+    except FileNotFoundError as exc:
+        print(f"error: no such file: {exc.args[0]}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+
+    if batch and args.out and args.out.suffix.lower() in {".pdf", ".md"}:
+        print("error: -o/--out must be a directory when input is a directory", file=sys.stderr)
+        return EXIT_BAD_INPUT
+
+    status = EXIT_OK
+    for input_path in inputs:
+        # Courtesy PII strip applies to OLF inputs, never to Markdown localization.
+        if not args.no_pii_strip and args.format != "assets":
+            try:
+                from .pii import strip_in_place
+                report = strip_in_place(input_path)
+                if report["fields"] or report["emails"]:
+                    _log(args, f"privacy: stripped {report['fields']} identity field(s) "
+                         f"and {report['emails']} e-mail address(es) from {input_path} (in place)")
+                else:
+                    _log(args, f"privacy: no identity metadata found in {input_path}")
+            except Exception as exc:
+                print(f"error: PII strip failed for {input_path}: {exc}", file=sys.stderr)
+                status = max(status, EXIT_BAD_INPUT)
+                continue
+
+        result = _run_one(args, input_path, batch=batch)
+        status = max(status, result)
+    return status

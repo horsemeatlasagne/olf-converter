@@ -170,14 +170,19 @@ def extract_zip(zip_path, out_dir):
     return out_dir
 
 
-def rewrite_image_links(markdown, images_src, images_dest):
-    """Rewrite ``![](images/x)`` to point at a sibling local ``images_dest``."""
-    images_dest = Path(images_dest)
-    images_dest.mkdir(parents=True, exist_ok=True)
+def rewrite_image_links(markdown, images_src, assets_dir):
+    """Compatibility wrapper for the old ``images_dest`` helper.
+
+    New code should use :func:`olfconv.assets.localize_markdown`, which writes
+    MinerU bundle images into the standard ``assets/<markdown-stem>/`` layout.
+    This wrapper remains for callers that only have Markdown text and keeps
+    the legacy ``<assets_dir-name>/<file>`` rewrite semantics.
+    """
+    assets_dir = Path(assets_dir)
+    assets_dir.mkdir(parents=True, exist_ok=True)
     if Path(images_src).is_dir():
         for f in Path(images_src).iterdir():
             if f.is_file():
-                (images_dest / f.name).write_bytes(f.read_bytes())
-    # links become relative to the .md file: "<dest-name>/<file>"
-    name = images_dest.name
+                (assets_dir / f.name).write_bytes(f.read_bytes())
+    name = assets_dir.name
     return markdown.replace("](images/", f"]({name}/")

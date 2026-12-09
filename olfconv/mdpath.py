@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
 from . import correct, mineru
-from .config import require
+from .config import get_config, load_env_file, require
 from .olf import Document
 from .pdf import mm_to_pt, write_pdf
-from .raster import write_png
 from .render import LIGHT, render_page
+from .assets import localize_file
 
 PAGE_WIDTH_MM = 297.0
 
@@ -22,6 +23,8 @@ class MdError(RuntimeError):
 
 def _prepare(doc, dpi, workdir):
     """Render light pages: a PDF (MinerU default input) and per-page PNGs."""
+    from .raster import write_png
+
     workdir = Path(workdir)
     width_pt = mm_to_pt(PAGE_WIDTH_MM)
     cache = {}
@@ -129,8 +132,112 @@ def _mineru_cache_mark(workdir):
     (result_dir / ".cache-key").write_text(key + "\n", encoding="ascii")
 
 
+def _correction_cache_key(md_text, png_path, base_url, api_key, model):
+    """Stable key for one correction request: model + settings + inputs."""
+    h = hashlib.sha256()
+    h.update(b"olfconv-correction-v1\0")
+    for value in (base_url, api_key, model):
+        h.update(value.encode("utf-8") + b"\0")
+    h.update(Path(png_path).read_bytes() + b"\0")
+    h.update(md_text.encode("utf-8"))
+    return h.hexdigest()
+
+
+def _correction_cache_get(cache_dir, key):
+    """Return the cached corrected Markdown and dropped references, or None."""
+    path = Path(cache_dir) / f"{key}.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if (isinstance(value, list) and len(value) == 2
+                and isinstance(value[0], str)
+                and isinstance(value[1], list)
+                and all(isinstance(item, str) for item in value[1])):
+            return value[0], value[1]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _correction_cache_put(cache_dir, key, corrected, dropped):
+    """Atomically store one per-page correction result."""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps([corrected, dropped], ensure_ascii=False)
+    tmp = cache_dir / f".{key}.tmp"
+    tmp.write_text(payload + "\n", encoding="utf-8")
+    tmp.replace(cache_dir / f"{key}.json")
+
+
+def _heading_cache_key(md_text, base_url, api_key, model):
+    """Stable key for the whole-document heading pass."""
+    h = hashlib.sha256()
+    h.update(b"olfconv-heading-v1\0")
+    for value in (base_url, api_key, model):
+        h.update(value.encode("utf-8") + b"\0")
+    h.update(md_text.encode("utf-8"))
+    return h.hexdigest()
+
+
+def _heading_cache_get(cache_dir, key):
+    path = Path(cache_dir) / f"{key}.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(value, str):
+            return value
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _heading_cache_put(cache_dir, key, corrected):
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp = cache_dir / f".{key}.tmp"
+    tmp.write_text(json.dumps(corrected, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(cache_dir / f"{key}.json")
+
+
+def _cached_call(cache_dir, name, key_fn, transport, fn_name, key_args,
+                 call_args, llm, log, label, cache_result=None):
+    """Return a cached correction result, calling the transport on a miss.
+
+    ``key_args`` are the semantically relevant inputs; ``call_args`` is the
+    full transport signature (it may include a path-like object whose bytes
+    are already represented by ``key_args``). ``cache_result`` can reject a
+    model response that is syntactically valid but not a usable correction.
+    """
+    key = key_fn(*key_args, llm["LLM_BASE_URL"], llm["LLM_API_KEY"], llm["LLM_MODEL"])
+    cache_dir = Path(cache_dir) / name
+    if name == "heading":
+        hit = _heading_cache_get(cache_dir, key)
+    else:
+        hit = _correction_cache_get(cache_dir, key)
+    if hit is not None:
+        log(f"{label}: correction cache hit")
+        return hit
+    result = _call(transport, fn_name, *call_args,
+                   llm["LLM_BASE_URL"], llm["LLM_API_KEY"], llm["LLM_MODEL"])
+    if cache_result is None or cache_result(result):
+        if name == "heading":
+            _heading_cache_put(cache_dir, key, result)
+        else:
+            corrected, dropped = result
+            _correction_cache_put(cache_dir, key, corrected, dropped)
+    return result
+
+
+def _mineru_token():
+    """Return the MinerU API credential, accepting the legacy ``_KEY`` name."""
+    file_values = load_env_file()
+    token = get_config("MINERU_API_TOKEN", file_values)
+    token = token or get_config("MINERU_API_KEY", file_values)
+    if not token:
+        raise KeyError("MINERU_API_TOKEN (or MINERU_API_KEY)")
+    return token
+
+
 def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
-            use_llm=True, heading_pass=False, keep_workdir=False, workdir=None,
+            use_llm=False, heading_pass=False, keep_workdir=False, workdir=None,
             log=print, transport=None):
     """Run the full Markdown pipeline. Returns the path to the written .md.
 
@@ -138,8 +245,7 @@ def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
     ``{'request_upload_urls','upload_file','poll_batch','download_zip',
     'correct_page','correct_whole_document'}``.
     """
-    creds = require(["MINERU_API_TOKEN"]) if transport is None else {}
-    token = creds.get("MINERU_API_TOKEN")
+    token = _mineru_token() if transport is None else None
     if use_llm and transport is None:
         llm = require(["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"])
     else:
@@ -180,11 +286,11 @@ def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
 
     full_md_path = _find(extracted, "full.md")
     markdown = full_md_path.read_text(encoding="utf-8")   # raw: images/ links
-    images_dir = Path(out_md).with_suffix(".images")
-
     if not use_llm:
-        markdown = mineru.rewrite_image_links(markdown, extracted / "images", images_dir)
         _atomic_write(out_md, markdown)
+        report = localize_file(out_md, source_images=extracted / "images", log=log)
+        if report.failed:
+            log(f"warning: {report.failed} image reference(s) remain remote or unresolved")
         log(f"wrote {out_md} (MinerU markdown, no correction)")
         return out_md
 
@@ -204,9 +310,16 @@ def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
             if not text.strip():
                 log(f"warning: {png.name}: no MinerU text for page {page_no}; page left empty")
                 continue
-            part, dropped = _call(
-                transport, "correct_page", text, png,
-                llm["LLM_BASE_URL"], llm["LLM_API_KEY"], llm["LLM_MODEL"],
+            part, dropped = _cached_call(
+                workdir / ".correction-cache", "pages",
+                _correction_cache_key, transport, "correct_page",
+                (text, png), (text, png), llm, log, png.name,
+                cache_result=lambda result: (
+                    isinstance(result, tuple) and len(result) == 2
+                    and isinstance(result[0], str)
+                    and isinstance(result[1], list)
+                    and all(isinstance(item, str) for item in result[1])
+                ),
             )
             if dropped:
                 log(f"warning: {png.name}: correction dropped {len(dropped)} figure reference(s); re-inserted")
@@ -216,9 +329,14 @@ def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
     if heading_pass:
         log("running whole-document heading pass …")
         before = corrected
-        heading_out = _call(
-            transport, "correct_whole_document", corrected,
-            llm["LLM_BASE_URL"], llm["LLM_API_KEY"], llm["LLM_MODEL"],
+        heading_out = _cached_call(
+            workdir / ".correction-cache", "heading",
+            _heading_cache_key, transport, "correct_whole_document",
+            (corrected,), (corrected,), llm, log, "heading pass",
+            cache_result=lambda result: (
+                isinstance(result, str)
+                and len(result) >= 0.5 * len(before)
+            ),
         )
         # Guard: a formatter must return roughly the same document. If the model
         # instead replied in prose (a known failure mode), keep the pre-pass text.
@@ -229,9 +347,10 @@ def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
 
     # Rewrite image links exactly once, on the final text, so the LLM never
     # sees (or has a chance to revert) the local paths.
-    corrected = mineru.rewrite_image_links(corrected, extracted / "images", images_dir)
-
     _atomic_write(out_md, corrected)
+    report = localize_file(out_md, source_images=extracted / "images", log=log)
+    if report.failed:
+        log(f"warning: {report.failed} image reference(s) remain remote or unresolved")
     log(f"wrote {out_md}")
     return out_md
 

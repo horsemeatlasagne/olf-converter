@@ -61,6 +61,8 @@ def _read_stream(resp):
         if not line.startswith("data:"):
             continue
         payload = line[len("data:"):].strip()
+        if not payload:
+            continue
         if payload == "[DONE]":
             break
         try:
@@ -90,10 +92,14 @@ def _chat(base_url, api_key, model, messages, timeout=180, retries=4,
     connection; those are retried with backoff. A clean 4xx (bad request/auth)
     is not retried.
     """
-    body = json.dumps({"model": model, "messages": messages, "temperature": 0.3,
-                       "stream": True
-                    #    ,"frequency_penalty":1.0,"max_completion_tokens":20000
-                       }).encode("utf-8")
+    body = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.3,
+        "stream": True,
+        # Bias the correction pass toward speed over extended thinking.
+        "reasoning_effort": "low",
+    }).encode("utf-8")
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",

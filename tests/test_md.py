@@ -1,9 +1,12 @@
 import io
 import json
+import os
 import tempfile
 import unittest
 import zipfile
+from contextlib import chdir
 from pathlib import Path
+from unittest.mock import patch
 
 from olfconv import correct, mineru
 
@@ -22,9 +25,9 @@ class TestMineruHelpers(unittest.TestCase):
             src.mkdir()
             (src / "a.jpg").write_bytes(b"x")
             md = "text\n\n![fig](images/a.jpg)\n\nmore"
-            out = mineru.rewrite_image_links(md, src, Path(td) / "out.images")
-            self.assertIn("![fig](out.images/a.jpg)", out)
-            self.assertTrue((Path(td) / "out.images" / "a.jpg").exists())
+            out = mineru.rewrite_image_links(md, src, Path(td) / "assets" / "out")
+            self.assertIn("![fig](out/a.jpg)", out)
+            self.assertTrue((Path(td) / "assets" / "out" / "a.jpg").exists())
 
 
 class TestFigureValidator(unittest.TestCase):
@@ -63,6 +66,48 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(KeyError) as ctx:
             config.require(["NOPE_XYZ"], file_values={})
         self.assertIn("NOPE_XYZ", str(ctx.exception))
+
+    def test_default_env_files_merge_with_local_override(self):
+        from olfconv import config
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env").write_text("A=base\nB=base\n")
+            (root / ".env.local").write_text("B=local\nC=local\n")
+            with chdir(root):
+                vals = config.load_env_file()
+        self.assertEqual(vals, {"A": "base", "B": "local", "C": "local"})
+
+    def test_mineru_key_from_dotenv_is_accepted(self):
+        from olfconv import mdpath
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env").write_text("MINERU_API_KEY=key-from-dotenv\n")
+            env = os.environ.copy()
+            env.pop("MINERU_API_KEY", None)
+            env.pop("MINERU_API_TOKEN", None)
+            with patch.dict(os.environ, env, clear=True), chdir(root):
+                self.assertEqual(mdpath._mineru_token(), "key-from-dotenv")
+
+    def test_mineru_token_wins_over_legacy_key(self):
+        from olfconv import mdpath
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env").write_text(
+                "MINERU_API_KEY=legacy\nMINERU_API_TOKEN=canonical\n"
+            )
+            env = os.environ.copy()
+            env.pop("MINERU_API_KEY", None)
+            env.pop("MINERU_API_TOKEN", None)
+            with patch.dict(os.environ, env, clear=True), chdir(root):
+                self.assertEqual(mdpath._mineru_token(), "canonical")
+
+    def test_mineru_token_from_environment_is_accepted(self):
+        from olfconv import mdpath
+        env = os.environ.copy()
+        env["MINERU_API_TOKEN"] = "token-from-env"
+        env.pop("MINERU_API_KEY", None)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(mdpath._mineru_token(), "token-from-env")
 
 
 class TestPageSplit(unittest.TestCase):
@@ -130,6 +175,11 @@ class TestMdPipelineWithStub(unittest.TestCase):
         buf.seek(0)
         return buf
 
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
     def test_end_to_end_stubbed(self):
         from olfconv import mdpath
 
@@ -166,6 +216,7 @@ class TestMdPipelineWithStub(unittest.TestCase):
                 workdir=Path(td) / "work", log=lambda m: None, transport=T,
             )
             text = out_md.read_text()
+        self.assertEqual(calls["page"], 1)
         self.assertEqual(calls["doc"], 1)
         self.assertIn("fixed headings", text)
 
@@ -216,7 +267,7 @@ class TestMdPipelineWithStub(unittest.TestCase):
         self.assertIn("PAGE ONE", text)
         self.assertIn("PAGE SEVEN", text)
 
-    def test_no_llm_skips_correction(self):
+    def test_default_skips_correction(self):
         from olfconv import mdpath
 
         class T:
@@ -233,12 +284,58 @@ class TestMdPipelineWithStub(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_md = Path(td) / "out.md"
             mdpath.convert(
-                FIXTURE, out_md, dpi=72, use_llm=False,
+                FIXTURE, out_md, dpi=72,
                 workdir=Path(td) / "work", log=lambda m: None, transport=T,
             )
             text = out_md.read_text()
+            asset = Path(td) / "assets" / "out" / "fig1.jpg"
+            self.assertTrue(asset.exists())
+            self.assertIn("assets/out/fig1.jpg", text)
         self.assertIn("Chapitre 2", text)
         self.assertNotIn("fixed headings", text)
+
+    def test_llm_correction_results_are_cached_per_page(self):
+        from olfconv import mdpath
+
+        calls = {"page": 0, "doc": 0}
+
+        class T:
+            request_upload_urls = staticmethod(lambda files, token, **kw: ("b", ["http://x"]))
+            upload_file = staticmethod(lambda url, path: None)
+            poll_batch = staticmethod(lambda bid, token, **kw: [{"state": "done", "full_zip_url": "http://zip"}])
+
+            @staticmethod
+            def download_zip(url, dest):
+                Path(dest).write_bytes(TestMdPipelineWithStub._zip_bytes())
+                return Path(dest)
+
+            @staticmethod
+            def correct_page(md, png, base, key, model):
+                calls["page"] += 1
+                return "cached page", []
+
+            @staticmethod
+            def correct_whole_document(md, base, key, model):
+                calls["doc"] += 1
+                return md + " heading"
+
+        common = dict(dpi=72, use_llm=True, heading_pass=True,
+                      workdir=Path(self.td) / "work", log=lambda m: None, transport=T)
+        mdpath.convert(FIXTURE, Path(self.td) / "one.md", **common)
+        mdpath.convert(FIXTURE, Path(self.td) / "two.md", **common)
+        self.assertEqual(calls["page"], 1)
+        self.assertEqual(calls["doc"], 1)
+        self.assertIn("cached page", (Path(self.td) / "two.md").read_text())
+
+    def test_default_no_llm_requires_mineru_credentials(self):
+        from olfconv import mdpath
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch("olfconv.mdpath._mineru_token", return_value="token") as req:
+                with patch("olfconv.mdpath._prepare", side_effect=RuntimeError("stop after creds")):
+                    with self.assertRaises(RuntimeError):
+                        mdpath.convert(FIXTURE, Path(td) / "out.md")
+        req.assert_called_once_with()
 
 
 if __name__ == "__main__":

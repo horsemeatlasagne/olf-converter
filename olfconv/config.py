@@ -1,13 +1,15 @@
-"""Configuration: environment variables with a ``.env.local`` fallback."""
+"""Configuration: environment variables with local dotenv fallbacks."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
+DEFAULT_ENV_FILES = (".env", ".env.local")
 
-def load_env_file(path=".env.local"):
-    """Parse a simple KEY=VALUE file into a dict (no export, no quoting magic)."""
+
+def _load_env_file(path):
+    """Parse one simple KEY=VALUE file into a dict (no export, no quoting magic)."""
     p = Path(path)
     values = {}
     if not p.exists():
@@ -21,10 +23,26 @@ def load_env_file(path=".env.local"):
     return values
 
 
+def load_env_file(path=None):
+    """Parse a dotenv file, or merge the default dotenv files.
+
+    ``.env.local`` wins over ``.env`` when both define the same variable, which
+    keeps machine-local overrides conventional while still supporting the
+    common ``.env`` name.
+    """
+    if path is not None:
+        return _load_env_file(path)
+    values = {}
+    for candidate in DEFAULT_ENV_FILES:
+        values.update(_load_env_file(candidate))
+    return values
+
+
 def get_config(env_name, file_values=None, default=None):
-    """Environment first, then ``.env.local``, then ``default``."""
-    if env_name in os.environ:
-        return os.environ[env_name]
+    """Environment first, then dotenv files, then ``default``."""
+    env_value = os.environ.get(env_name)
+    if env_value:
+        return env_value
     if file_values is None:
         file_values = load_env_file()
     return file_values.get(env_name, default)

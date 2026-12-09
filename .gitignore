@@ -5,6 +5,7 @@
 .venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
 
 # Local output and scratch
 data/
@@ -21,6 +22,10 @@ coulomb/
 # Local config and tooling
 .claude/
 CLAUDE.md
+.env
 .env.local
 /.cocoindex_code/
 .serena/
+
+.codex/
+.remember/
