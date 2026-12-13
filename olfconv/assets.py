@@ -4,6 +4,13 @@ MinerU results use ``images/...`` links inside their result bundle, while some
 MinerU entry points return remote image URLs.  This module handles both forms
 and gives each Markdown file one stable sibling directory:
 ``assets/<markdown-stem>/``.
+
+Naming: bundle-image copies are renamed to the first 8 hex chars of the image
+bytes' SHA-256 (extension kept from the source; e.g. ``images/fig1.jpg`` ->
+``assets/<stem>/a1b2c3d4.jpg``). Identical content reuses the existing file; a
+different file colliding on the short name gets a longer digest suffix
+(``<8hex>-<16hex>.<ext>``). Remote URLs keep their existing 16-hex URL-hash
+naming. Existing assets are never renamed.
 """
 
 from __future__ import annotations
@@ -55,11 +62,6 @@ def url_extension(url: str) -> str:
     return ext if ext.isalnum() and len(ext) <= 10 else ""
 
 
-def _safe_name(name: str) -> str:
-    name = Path(name).name
-    return name or "asset"
-
-
 def _existing_by_stem(directory: Path, stem: str) -> Path | None:
     if not directory.is_dir():
         return None
@@ -82,19 +84,43 @@ def download_image(url: str) -> tuple[bytes, str]:
     return data, ext
 
 
-def _local_target(source: Path, assets_dir: Path) -> Path:
-    """Choose a stable target, disambiguating same-named different files."""
-    name = _safe_name(source.name)
-    target = assets_dir / name
+SHORT_HASH_LEN = 8
+COLLISION_SUFFIX_LEN = 16
+
+
+def _short_target(assets_dir: Path, data: bytes, digest: str, ext: str) -> Path:
+    """Choose the 8-hex content-hash target, disambiguating real collisions.
+
+    The target is ``<sha256[:8]><ext>``. If it already exists with identical
+    bytes it is reused; if a different file holds the short name, a longer
+    digest suffix (``<8hex>-<16hex><ext>``) disambiguates.
+    """
+    target = assets_dir / f"{digest[:SHORT_HASH_LEN]}{ext}"
     if not target.exists():
         return target
     try:
-        if target.read_bytes() == source.read_bytes():
+        if target.read_bytes() == data:
             return target
     except OSError:
         pass
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-    return assets_dir / f"{Path(name).stem}-{digest}{Path(name).suffix}"
+    n = COLLISION_SUFFIX_LEN
+    while True:
+        target = assets_dir / f"{digest[:SHORT_HASH_LEN]}-{digest[:n]}{ext}"
+        if not target.exists():
+            return target
+        try:
+            if target.read_bytes() == data:
+                return target
+        except OSError:
+            pass
+        n += COLLISION_SUFFIX_LEN
+
+
+def _local_target(source: Path, assets_dir: Path) -> Path:
+    """Choose the 8-hex content-hash target for a bundle image copy."""
+    data = source.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    return _short_target(assets_dir, data, digest, source.suffix)
 
 
 def localize_markdown(
@@ -109,9 +135,11 @@ def localize_markdown(
 ) -> tuple[str, AssetReport]:
     """Copy/download image links and rewrite them relative to the Markdown file.
 
-    ``source_images`` is the extracted MinerU ``images`` directory. Remote URLs
-    are downloaded with ``fetch_image``. Existing assets are reused, making the
-    operation safe to repeat.
+    ``source_images`` is the extracted MinerU ``images`` directory. Bundle
+    image copies are named by the first 8 hex chars of the image bytes'
+    SHA-256; remote URLs are downloaded with ``fetch_image`` under their
+    16-hex URL hash. Existing assets are reused, making the operation safe
+    to repeat.
     """
     assets_dir = Path(assets_dir)
     source_images = Path(source_images) if source_images is not None else None
@@ -183,6 +211,7 @@ def localize_file(
     source_images: str | Path | None = None,
     assets_root: str | Path | None = None,
     link_prefix: str | None = None,
+    backup_dir: str | Path | None = None,
     verbose: bool = False,
     fetch_image=download_image,
     log=print,
@@ -191,7 +220,10 @@ def localize_file(
 
     ``assets_root`` defaults to ``assets/`` beside the Markdown. ``link_prefix``
     controls the rewritten Markdown path; by default it is
-    ``assets/<markdown-stem>`` relative to the Markdown file.
+    ``assets/<markdown-stem>`` relative to the Markdown file. ``backup_dir``
+    moves the write-once ``.bak`` of the original Markdown into that directory
+    (same filename, ``<md-name>.bak``); by default it is written beside the
+    Markdown. Existing ``.bak`` files are never overwritten.
     """
     md_path = Path(md_path)
     original = md_path.read_text(encoding="utf-8")
@@ -207,7 +239,11 @@ def localize_file(
         log=log,
     )
     if result != original:
-        backup = md_path.with_suffix(md_path.suffix + ".bak")
+        if backup_dir is not None:
+            backup = Path(backup_dir) / (md_path.name + ".bak")
+            backup.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            backup = md_path.with_suffix(md_path.suffix + ".bak")
         if not backup.exists():
             backup.write_text(original, encoding="utf-8")
         tmp = md_path.with_suffix(md_path.suffix + ".tmp")
@@ -227,6 +263,7 @@ def localize_directory(
     *,
     assets_root: str | Path | None = None,
     link_prefix_root: str | None = None,
+    backup_dir: str | Path | None = None,
     verbose: bool = False,
     fetch_image=download_image,
     log=print,
@@ -251,6 +288,7 @@ def localize_directory(
             md_path,
             assets_root=assets_root,
             link_prefix=prefix,
+            backup_dir=backup_dir,
             verbose=verbose,
             fetch_image=fetch_image,
             log=log,

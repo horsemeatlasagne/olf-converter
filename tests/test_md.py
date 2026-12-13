@@ -212,7 +212,7 @@ class TestMdPipelineWithStub(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_md = Path(td) / "out.md"
             mdpath.convert(
-                FIXTURE, out_md, dpi=72, use_llm=True, heading_pass=True,
+                FIXTURE, out_md, dpi=72, use_llm=True,
                 workdir=Path(td) / "work", log=lambda m: None, transport=T,
             )
             text = out_md.read_text()
@@ -256,6 +256,10 @@ class TestMdPipelineWithStub(unittest.TestCase):
                 calls["page"] += 1
                 return "WRONG", []
 
+            @staticmethod
+            def correct_whole_document(md, base, key, model):
+                return md
+
         with tempfile.TemporaryDirectory() as td:
             out_md = Path(td) / "out.md"
             mdpath.convert(
@@ -288,9 +292,9 @@ class TestMdPipelineWithStub(unittest.TestCase):
                 workdir=Path(td) / "work", log=lambda m: None, transport=T,
             )
             text = out_md.read_text()
-            asset = Path(td) / "assets" / "out" / "fig1.jpg"
-            self.assertTrue(asset.exists())
-            self.assertIn("assets/out/fig1.jpg", text)
+            assets = list((Path(td) / "assets" / "out").glob("*"))
+            self.assertEqual(len(assets), 1, "one bundle image must be copied")
+            self.assertIn("assets/out/", text)
         self.assertIn("Chapitre 2", text)
         self.assertNotIn("fixed headings", text)
 
@@ -319,7 +323,7 @@ class TestMdPipelineWithStub(unittest.TestCase):
                 calls["doc"] += 1
                 return md + " heading"
 
-        common = dict(dpi=72, use_llm=True, heading_pass=True,
+        common = dict(dpi=72, use_llm=True,
                       workdir=Path(self.td) / "work", log=lambda m: None, transport=T)
         mdpath.convert(FIXTURE, Path(self.td) / "one.md", **common)
         mdpath.convert(FIXTURE, Path(self.td) / "two.md", **common)

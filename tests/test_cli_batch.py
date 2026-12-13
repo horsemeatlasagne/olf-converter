@@ -25,17 +25,19 @@ class TestBatchInput(unittest.TestCase):
             root = Path(td) / "in"
             out = Path(td) / "out"
             root.mkdir()
-            (root / "b.olf").write_bytes(b"")
-            (root / "a.olf").write_bytes(b"")
+            # valid empty-zip OLFs: PII strip (always on) rewrites them in place
+            EMPTY_OLF = b"PK\x05\x06" + b"\x00" * 18
+            (root / "b.olf").write_bytes(EMPTY_OLF)
+            (root / "a.olf").write_bytes(EMPTY_OLF)
             seen = []
 
-            def fake_run(args, path, batch=False):
+            def fake_run(args, path, batch=False, **kw):
                 seen.append((path.name, cli._output_path(path, args, batch, ".md")))
-                return cli.EXIT_OK
+                return cli.EXIT_OK, None, True
 
             args = Namespace(out=out, format="md")
             with patch.object(cli, "_run_one", side_effect=fake_run):
-                result = cli.main([str(root), "--format", "md", "--no-pii-strip", "-o", str(out)])
+                result = cli.main([str(root), "--format", "md", "--llm", "off", "-o", str(out)])
 
         self.assertEqual(result, cli.EXIT_OK)
         self.assertEqual(
@@ -59,7 +61,7 @@ class TestBatchInput(unittest.TestCase):
                 with zipfile.ZipFile(root / name, "w") as zf:
                     zf.writestr("content.json", '{"olf":{"width":1920,"height":1080,"pageset":[]}}')
 
-            result = cli.main([str(root), "--format", "pdf", "-o", str(out), "--no-pii-strip", "-q"])
+            result = cli.main([str(root), "--format", "pdf", "-o", str(out), "-q"])
 
             self.assertEqual(result, cli.EXIT_OK)
             self.assertEqual(sorted(p.name for p in out.iterdir()), ["a.pdf", "b.pdf"])

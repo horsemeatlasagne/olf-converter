@@ -237,13 +237,15 @@ def _mineru_token():
 
 
 def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
-            use_llm=False, heading_pass=False, keep_workdir=False, workdir=None,
+            use_llm=False, workdir=None, backup_dir=None,
             log=print, transport=None):
     """Run the full Markdown pipeline. Returns the path to the written .md.
 
+    The heading pass runs automatically whenever the LLM pass runs (v2 §4).
     ``transport`` is an optional dict of callables for testing:
     ``{'request_upload_urls','upload_file','poll_batch','download_zip',
-    'correct_page','correct_whole_document'}``.
+    'correct_page','correct_whole_document'}``. The CLI owns workdir and
+    cache-keep semantics and always passes ``workdir`` explicitly.
     """
     token = _mineru_token() if transport is None else None
     if use_llm and transport is None:
@@ -288,7 +290,8 @@ def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
     markdown = full_md_path.read_text(encoding="utf-8")   # raw: images/ links
     if not use_llm:
         _atomic_write(out_md, markdown)
-        report = localize_file(out_md, source_images=extracted / "images", log=log)
+        report = localize_file(out_md, source_images=extracted / "images",
+                               backup_dir=backup_dir, log=log)
         if report.failed:
             log(f"warning: {report.failed} image reference(s) remain remote or unresolved")
         log(f"wrote {out_md} (MinerU markdown, no correction)")
@@ -326,7 +329,7 @@ def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
             corrected_parts.append(part)
         corrected = "\n\n".join(corrected_parts)
 
-    if heading_pass:
+    if use_llm:
         log("running whole-document heading pass …")
         before = corrected
         heading_out = _cached_call(
@@ -348,7 +351,8 @@ def convert(document_path, out_md, dpi=300, lang="latin", model="vlm",
     # Rewrite image links exactly once, on the final text, so the LLM never
     # sees (or has a chance to revert) the local paths.
     _atomic_write(out_md, corrected)
-    report = localize_file(out_md, source_images=extracted / "images", log=log)
+    report = localize_file(out_md, source_images=extracted / "images",
+                           backup_dir=backup_dir, log=log)
     if report.failed:
         log(f"warning: {report.failed} image reference(s) remain remote or unresolved")
     log(f"wrote {out_md}")
@@ -368,6 +372,7 @@ def _find(root, name):
 
 
 def _default_workdir(out_md):
+    """Fallback workdir beside the output; the CLI always passes one itself."""
     return Path(out_md).with_suffix(".work")
 
 
